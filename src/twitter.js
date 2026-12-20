@@ -1,10 +1,8 @@
 // Source module for the "diagnose an X account" feature. Resolves a handle or
 // X link to a user, pulls their recent original posts, and cleans them into
-// scoreable text. Everything goes through twitterapi.io (a third-party X
-// scraper) via api(), which retries transient failures. The key lives in the
-// TWITTERAPI_KEY secret.
-
-const BASE = 'https://api.twitterapi.io';
+// scoreable text. X_DIAGNOSIS_PROVIDER=blipbird opts into paid reads with a
+// separate BLIPBIRD_API_KEY Worker secret. Pages are billed before filtering.
+// Otherwise use the existing TWITTERAPI_KEY binding.
 
 // Reserved X paths that look like handles but aren't accounts.
 const RESERVED = new Set([
@@ -29,7 +27,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // occasionally returns an empty body transiently. We back off generously
 // (longer on a 429) and retry before giving up. Throws on exhaustion.
 async function api(env, path, params, retries = 4) {
-  const url = new URL(BASE + path);
+  const blipbird = env.X_DIAGNOSIS_PROVIDER === 'blipbird';
+  const key = blipbird ? env.BLIPBIRD_API_KEY : env.TWITTERAPI_KEY;
+  if (!key?.trim()) throw fail('upstream', 'missing post source key');
+  const origin = blipbird ? 'https://api.blipbird.com' : 'https://api.twitterapi.io';
+  const url = new URL(origin + path);
   for (const [k, v] of Object.entries(params || {})) {
     if (v != null && v !== '') url.searchParams.set(k, v);
   }
@@ -38,23 +40,23 @@ async function api(env, path, params, retries = 4) {
     let throttled = false;
     try {
       const res = await fetch(url, {
-        headers: { 'X-API-Key': env.TWITTERAPI_KEY },
+        headers: { 'X-API-Key': key },
+        redirect: 'manual',
         signal: AbortSignal.timeout(20_000),
       });
       throttled = res.status === 429;
       const data = await res.json().catch(() => null);
-      // Success shapes vary by endpoint: user/last_tweets wrap payloads as
-      // { status:'success', data, … } while advanced_search returns a bare
-      // { tweets, has_next_page, next_cursor }. Throttle/error: { error, message }.
-      if (!throttled && data && (data.status === 'success' || data.data || data.tweets)) return data;
-      lastErr = new Error(data?.message || data?.msg || `twitterapi ${res.status}`);
-      // Definitive answers aren't transient — don't burn retries on them:
-      // status:'error' = the API resolved the request (e.g. "user not found");
-      // 402 = out of credits, 401/403 = bad key.
-      if (data?.status === 'error' || [401, 402, 403].includes(res.status)) throw lastErr;
+      // Check status first: an error envelope may itself contain an empty tweets array.
+      if (!throttled && res.status < 500 && res.status !== 408) {
+        if (!res.ok || data?.status === 'error') {
+          throw fail('terminal', data?.message || data?.msg || `post source HTTP ${res.status}`);
+        }
+        if (data && (data.status === 'success' || data.data || data.tweets)) return data;
+      }
+      lastErr = new Error(`post source HTTP ${res.status}`);
     } catch (err) {
       lastErr = err;
-      if (/not found|credits|unauthorized/i.test(String(err.message))) throw err;
+      if (err.code === 'terminal') throw err;
     }
     if (attempt < retries) await sleep(throttled ? 1800 + 700 * attempt : 500 * (attempt + 1));
   }
@@ -142,6 +144,7 @@ export async function searchSamples(env, handle, opts = {}) {
   let words = 0;
   let pages = 0;
   let cursor = '';
+  const seenCursors = new Set();
 
   for (let page = 0; page < maxPages; page++) {
     if (page > 0) await sleep(1200); // stay under twitterapi.io's per-key QPS
@@ -181,7 +184,8 @@ export async function searchSamples(env, handle, opts = {}) {
     }
 
     if (samples.length >= maxTweets) break;
-    if (!data.has_next_page || !data.next_cursor) break;
+    if (!data.has_next_page || !data.next_cursor || seenCursors.has(data.next_cursor)) break;
+    seenCursors.add(data.next_cursor);
     cursor = data.next_cursor;
   }
 
